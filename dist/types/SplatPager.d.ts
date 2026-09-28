@@ -86,6 +86,22 @@ export interface SplatPagerOptions {
      */
     numFetchers?: number;
 }
+export interface SplatPageRequest {
+    splats: PagedSplats;
+    chunk: number;
+}
+export interface SplatPageRequestStatus {
+    requestedPages: number;
+    residentPages: number;
+    uploadedPages: number;
+    residentSplats: number;
+}
+type SplatPageResidency = {
+    page: number;
+    lru: number;
+    numSplats: number;
+    uploaded: boolean;
+};
 export declare class SplatPager {
     renderer: THREE.WebGLRenderer;
     extSplats: boolean;
@@ -97,10 +113,15 @@ export declare class SplatPager {
     autoDrive: boolean;
     numFetchers: number;
     fetchPause: number;
-    splatsChunkToPage: Map<PagedSplats, ({
-        page: number;
-        lru: number;
-    } | undefined)[]>;
+    onLoadProfile?: (event: {
+        stage: string;
+        start: number;
+        duration: number;
+        url: string;
+        chunk: number;
+        bytes?: number;
+    }) => void;
+    splatsChunkToPage: Map<PagedSplats, (SplatPageResidency | undefined)[]>;
     pageToSplatsChunk: ({
         splats: PagedSplats;
         chunk: number;
@@ -147,6 +168,8 @@ export declare class SplatPager {
         splats: PagedSplats;
         chunk: number;
     }[];
+    private explicitRequests?;
+    private explicitDrawSignatures;
     packedTexture: dyno.DynoUsampler2DArray<"packedTexture", THREE.DataArrayTexture>;
     extTexture: dyno.DynoUsampler2DArray<"extTexture", THREE.DataArrayTexture>;
     sh1Texture: dyno.DynoUsampler2DArray<"sh1", THREE.DataArrayTexture>;
@@ -194,10 +217,12 @@ export declare class SplatPager {
     private ensureShTextures;
     private allocatePage;
     private freePage;
-    getSplatsChunk(splats: PagedSplats, chunk: number): {
-        page: number;
-        lru: number;
-    } | undefined;
+    getSplatsChunk(splats: PagedSplats, chunk: number): SplatPageResidency | undefined;
+    /**
+     * Drive an explicit page working set without invoking Spark's logical-tree
+     * traversal. Requests are ordered by priority and share this pager's GPU pool.
+     */
+    setPageRequests(requests: SplatPageRequest[]): SplatPageRequestStatus;
     private insertSplatsChunkPage;
     private removeSplatsChunkPage;
     private uploadPage;
@@ -227,3 +252,4 @@ export declare class SplatPager {
     static emptyExtSh3Texture: THREE.DataArrayTexture;
     static emptyExtSh3BTexture: THREE.DataArrayTexture;
 }
+export {};

@@ -8,7 +8,7 @@ use crate::decoder::{ChunkReceiver, SplatGetter, SplatInit, SplatProps, SplatRec
 
 pub const PLY_MAGIC: u32 = 0x00796c70; // "ply"
 const MAX_SPLAT_CHUNK: usize = 65536;
-const SH_C0: f32 = 0.28209479177387814;
+pub const SH_C0: f32 = 0.28209479177387814;
 const SUPER_CHUNK_SIZE: usize = 256;
 const POINT_CLOUD_PROPERTIES: [&str; 6] = ["x", "y", "z", "red", "green", "blue"];
 const DEFAULT_POINT_SCALE: f32 = 0.001;

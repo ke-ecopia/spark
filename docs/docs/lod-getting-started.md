@@ -124,11 +124,51 @@ The most important options are:
 - `--quality`: Use the higher-quality, slower `bhatt-lod` method. Recommended for offline LoD tree building and streaming.
 - `--max-sh=#`: Limit the maximum Spherical Harmonics encoded, from 0..3.
 - `--rad-chunked`: Output a chunked RAD file for streaming, with .RAD header and .RADC chunk files.
+- `--frontier-feature-size=#`: Export one child-free cut through the generated LoD tree. Nodes larger than the requested feature size are replaced by their children when possible. The value uses the input file's coordinate units and is a Spark Gaussian-size heuristic, not a measured geometric error.
+- `--frontier-level=<label>:<size>`: Export a named child-free cut. Repeat the option to emit several levels from the same generated logical tree.
+- `--frontier-leaves=<label>`: Export the original leaf splats as the finest named level.
+- `--frontier-bounded`: Experimental quality/bhatt-lod aggregation forest.
+  Requires at least one `--frontier-level`; the largest requested feature-size
+  threshold bounds accepted merges and the final spatial-grid pass. Original
+  leaves larger than that threshold remain intact. All requested cuts, and
+  optional original leaves, share one merge history. This changes coarse
+  aggregation relative to full-tree extraction and needs visual validation.
+  It cannot be combined with `--quick` or `--frontier-leaves-direct`.
+- `--frontier-leaves-direct`: Experimental leaf-only shortcut. Requires
+  `--frontier-leaves=<label>`, no coarse frontier options, and a child-free input.
+  Skips aggregation while retaining validation, crop/rebase, spatial ordering,
+  and encoding. Off by default. Morton ties can change page ordering, so compare
+  decoded output rather than assuming byte-identical files. This does not
+  accelerate coarse or mixed-level exports.
+- `--rebase-origin=x,y,z`: Subtract a world-space origin from splat centers before building the LoD tree. Store the same origin in the external asset index so the runtime can restore placement without carrying large projected coordinates in GPU data.
 
-When using `--rad-chunked` the resulting files will be a small header file `my-splats-lod.rad` and chunks in `my-splats-lod-0.radc`, `...-lod-1.radc`, etc. Use the `my-splats-lod.rad` file as URL with `paged: true` and Spark will automatically fetch the chunks as needed.
+A named frontier output is `my-splats-frontier-<label>.rad`. It is a standalone,
+child-free payload: generated representatives retain native LOD opacity,
+independently of tree selection, and no parent/child tree is encoded.
+Use `--inflate` only for the alternative ordinary-opacity representation.
+With `--rad-chunked`,
+each level has one RAD header, one or more RADC files, and a
+`my-splats-frontier-<label>.pages.json` scheduling manifest. The manifest records
+page bounds, splat/byte counts, and hashes; the RAD header remains authoritative
+for decoding and chunk filenames.
+
+External schedulers can render these page sets through a shared `SplatPager` by
+constructing paged meshes with `enableLod: false` and calling
+`pager.setPageRequests()` with the desired `(PagedSplats, chunk)` working set.
+This bypasses Spark's logical-tree traversal while retaining its decoder, GPU
+page pool, sorting, and WebGL renderer.
+
+For a normal Spark tree, `--rad-chunked` produces a small header file
+`my-splats-lod.rad` and chunks in `my-splats-lod-0.radc`,
+`...-lod-1.radc`, etc. Use the `my-splats-lod.rad` file as URL with
+`paged: true` and Spark will automatically fetch the chunks as needed. Those
+chunks may contain nodes from different logical depths; their chunk numbers are
+not explicit LOD-level identifiers.
 
 The tool `build-lod` supports most splat file formats: .ply (including PlayCanvas compressed), .spz, .splat, .ksplat, .sog, .zip (containing SOGS files). It also accepts multiple file inputs, so you can for example run:
 ```shell
 npm run build-lod -- splats-dir/*.spz --quality
 ```
-Each file will have an `-lod.rad` suffix and extension added to it.
+Each file is processed independently and will have an `-lod.rad` suffix and
+extension added to it. Passing multiple files does not combine them into one LoD
+tree.

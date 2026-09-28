@@ -12,6 +12,26 @@ use crate::tsplat::{Tsplat, TsplatArray, TsplatMut, apply_swaps, compute_swaps, 
 
 const INFLATE_SCALE: bool = false;
 
+#[cfg(test)]
+mod centroid_tests {
+    use super::*;
+
+    #[test]
+    fn merged_center_stays_on_shared_ownership_boundary() {
+        for count in 2..128 {
+            let mut splats = GsplatArray::new();
+            let center = Vec3A::new(3298.9307, 1280.0, -167.3808);
+            for i in 0..count {
+                splats.splats.push(Gsplat::new(center, 0.1 + i as f32 * 0.007,
+                    Vec3A::ONE, Vec3A::new(0.2, 0.3, 0.001), Quat::IDENTITY));
+            }
+            let indices: Vec<_> = (0..count).collect();
+            let merged = splats.new_merged(&indices, 1.0);
+            assert_eq!(splats.get(merged).center(), center);
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Gsplat {
     pub center: Vec3,
@@ -316,13 +336,20 @@ impl TsplatArray for GsplatArray {
 
         let mut center = Vec3A::ZERO;
         let mut rgb = Vec3A::ZERO;
+        let mut center_min = Vec3A::splat(f32::INFINITY);
+        let mut center_max = Vec3A::splat(f32::NEG_INFINITY);
 
         for (i, &index) in indices.iter().enumerate() {
             let splat = self.get(index);
             let weight = weights[i];
             center = splat.center().mul_add(Vec3A::splat(weight), center);
+            center_min = center_min.min(splat.center());
+            center_max = center_max.max(splat.center());
             rgb = splat.rgb().mul_add(Vec3A::splat(weight), rgb);
         }
+        // A positive weighted mean cannot leave its inputs' bounds. Rounding
+        // normalized f32 weights can otherwise move boundary splats to a neighbor.
+        center = center.clamp(center_min, center_max);
 
         let mut total_cov = SymMat3::new_zeros();
         let filter2 = (0.5 * step).powi(2);

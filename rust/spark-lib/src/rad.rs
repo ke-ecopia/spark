@@ -26,10 +26,10 @@ pub const RAD_CHUNK_MAGIC: u32 = 0x43444152; // 'RADC'
 
 const GZ_LEVEL: u8 = 6;
 
-
 pub struct RadEncoder<T: SplatGetter> {
     pub getter: T,
     pub encoding: Option<SplatEncoding>,
+    lod_opacity: Option<bool>,
     pub max_sh: usize,
     pub center_encoding: RadCenterEncoding,
     pub alpha_encoding: RadAlphaEncoding,
@@ -253,6 +253,7 @@ impl<T: SplatGetter> RadEncoder<T> {
         Self {
             getter,
             encoding: None,
+            lod_opacity: None,
             max_sh: 3,
             center_encoding: RadCenterEncoding::default(),
             alpha_encoding: RadAlphaEncoding::default(),
@@ -269,6 +270,17 @@ impl<T: SplatGetter> RadEncoder<T> {
     pub fn with_max_sh(mut self, max_sh: usize) -> Self {
         self.max_sh = max_sh.min(3);
         self
+    }
+
+    /// LOD opacity is independent of whether this payload includes tree links.
+    /// The caller must supply opacities already mapped into the 0..2 range.
+    pub fn with_lod_opacity(mut self, enabled: bool) -> Self {
+        self.lod_opacity = Some(enabled);
+        self
+    }
+
+    fn uses_lod_opacity(&self) -> bool {
+        self.lod_opacity.unwrap_or_else(|| self.getter.has_lod_tree())
     }
 
     pub fn with_encoding(mut self, encoding: SplatEncoding) -> Self {
@@ -576,8 +588,9 @@ impl<T: SplatGetter> RadEncoder<T> {
             sh_code_count: self.sh_clusters.as_ref().map(|c| c.num_clusters as u32),
             comment: self.comment.clone(),
         };
-        if let Some(mut encoding) = self.encoding.clone().or_else(|| self.getter.get_encoding()) {
-            encoding.lod_opacity = self.getter.has_lod_tree();
+        if let Some(mut encoding) = self.encoding.clone().or_else(|| self.getter.get_encoding())
+            .or_else(|| self.lod_opacity.map(|_| SplatEncoding::default())) {
+            encoding.lod_opacity = self.uses_lod_opacity();
             meta.splat_encoding = Some(SetSplatEncoding::from(encoding));
         }
         let meta_bytes = if PRETTY {
@@ -630,7 +643,7 @@ impl<T: SplatGetter> RadEncoder<T> {
         }
         self.getter.get_opacity(base, count, &mut buffer[..count]);
 
-        let max_alpha = if self.getter.has_lod_tree() { 2.0 } else { 1.0 };
+        let max_alpha = if self.uses_lod_opacity() { 2.0 } else { 1.0 };
         let (enc, bytes, min, max) = match self.alpha_encoding {
             RadAlphaEncoding::F32 => (RadChunkPropertyEncoding::F32, encode_f32(&buffer, 1, count), None, None),
             RadAlphaEncoding::Auto |
@@ -911,8 +924,9 @@ impl<T: SplatGetter> RadEncoder<T> {
             splat_encoding: None,
             properties: props.iter().map(|(prop, _)| prop.clone()).collect::<Vec<_>>(),
         };
-        if let Some(mut encoding) = self.encoding.clone().or_else(|| self.getter.get_encoding()) {
-            encoding.lod_opacity = self.getter.has_lod_tree();
+        if let Some(mut encoding) = self.encoding.clone().or_else(|| self.getter.get_encoding())
+            .or_else(|| self.lod_opacity.map(|_| SplatEncoding::default())) {
+            encoding.lod_opacity = self.uses_lod_opacity();
             meta.splat_encoding = Some(SetSplatEncoding::from(encoding));
         }
 
@@ -1822,5 +1836,51 @@ impl<T: SplatReceiver> ChunkReceiver for RadDecoder<T> {
         }
         self.splats.finish()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod opacity_tests {
+    use super::*;
+    use crate::gsplat::{Gsplat, GsplatArray};
+    use glam::{Quat, Vec3A};
+
+    fn encoder() -> RadEncoder<GsplatArray> {
+        let mut splats = GsplatArray::new();
+        splats.push_splat(Gsplat::new(Vec3A::ZERO, 1.5, Vec3A::ONE,
+            Vec3A::ONE, Quat::IDENTITY), None, None, None);
+        RadEncoder::new(splats).with_alpha_encoding(RadAlphaEncoding::R8)
+    }
+
+    fn metadata(bytes: &[u8]) -> serde_json::Value {
+        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        serde_json::from_slice(&bytes[8..8 + len]).unwrap()
+    }
+
+    #[test]
+    fn child_free_lod_opacity_preserves_alpha_without_tree() {
+        let mut encoder = encoder().with_lod_opacity(true);
+        let (alpha, compressed) = encoder.encode_chunk_alpha(0, 1, &mut Vec::new());
+        assert_eq!(alpha.max, Some(2.0));
+        let decoded = decompress_to_vec(&compressed).unwrap();
+        assert!((decoded[0] as f32 * 2.0 / 255.0 - 1.5).abs() < 0.01);
+        let mut header = Vec::new();
+        let chunks = encoder.encode_with_chunks(&mut header, "page-").unwrap();
+        for bytes in [header.as_slice(), chunks[0].1.as_slice()] {
+            let meta = metadata(bytes);
+            assert_eq!(meta["splatEncoding"]["lodOpacity"], true);
+            assert!(meta.get("lodTree").is_none());
+        }
+        let mut single = Vec::new();
+        encoder.encode(&mut single).unwrap();
+        assert_eq!(metadata(&single)["splatEncoding"]["lodOpacity"], true);
+    }
+
+    #[test]
+    fn ordinary_child_free_alpha_keeps_original_range() {
+        let mut encoder = encoder();
+        assert!(!encoder.uses_lod_opacity());
+        let (alpha, _) = encoder.encode_chunk_alpha(0, 1, &mut Vec::new());
+        assert_eq!(alpha.max, Some(1.0));
     }
 }

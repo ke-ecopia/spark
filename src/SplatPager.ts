@@ -164,9 +164,21 @@ export class PagedSplats implements SplatSource {
 
   async fetchDecodeChunk(chunk: number) {
     let decodeBytes = undefined;
+    const profile = this.pager?.onLoadProfile;
+    let fetchStart = profile ? performance.now() : 0;
+    const emit = (stage: string, start: number, bytes?: number) => {
+      profile?.({ stage, start, duration: performance.now() - start,
+        url: this.rootUrl ?? "", chunk, bytes });
+    };
 
     if (this.fileType === SplatFileType.RAD) {
+      if (profile) {
+        await wasmInitialized;
+        emit("wasm_init_wait", fetchStart);
+        fetchStart = performance.now();
+      }
       const { meta, chunksStart } = await this.getRadMeta();
+      if (profile) { emit("metadata_wait", fetchStart); fetchStart = performance.now(); }
       if (chunk < 0 || chunk >= meta.chunks.length) {
         throw new Error(
           `Chunk index out of range: ${chunk} (max: ${meta.chunks.length - 1})`,
@@ -231,7 +243,11 @@ export class PagedSplats implements SplatSource {
       throw new Error("No url or fileBytes provided");
     }
 
-    return await workerPool.withWorker(async (worker) => {
+    if (profile) { emit("fetch", fetchStart, decodeBytes?.byteLength); }
+    const queueStart = profile ? performance.now() : 0;
+    let decodeStart = queueStart;
+    const decoded = await workerPool.withWorker(async (worker) => {
+      if (profile) { emit("worker_queue", queueStart); decodeStart = performance.now(); }
       if (!this.pager) {
         throw new Error("PagedSplats.pager not set");
       }
@@ -242,8 +258,8 @@ export class PagedSplats implements SplatSource {
           sh1Codes: this.sh1Codes?.slice(),
           sh2Codes: this.sh2Codes?.slice(),
           sh3Codes: this.sh3Codes?.slice(),
-        })) as { lodSplats: PackedResult };
-        const lodSplats = result.lodSplats;
+        })) as PackedResult | { lodSplats: PackedResult };
+        const lodSplats = "lodSplats" in result ? result.lodSplats : result;
         if (!this.splatEncoding) {
           this.splatEncoding = lodSplats.splatEncoding;
 
@@ -285,8 +301,8 @@ export class PagedSplats implements SplatSource {
         sh3Codes: sh3Codes
           ? [sh3Codes[0].slice(), sh3Codes[1].slice()]
           : undefined,
-      })) as { lodSplats: ExtResult };
-      const lodSplats = result.lodSplats;
+      })) as ExtResult | { lodSplats: ExtResult };
+      const lodSplats = "lodSplats" in result ? result.lodSplats : result;
       if (!this.splatEncoding) {
         this.splatEncoding = DEFAULT_SPLAT_ENCODING;
         this.numSh =
@@ -303,6 +319,8 @@ export class PagedSplats implements SplatSource {
       this.sh3Codes = lodSplats.extra.sh3Codes ?? this.sh3Codes;
       return lodSplats;
     });
+    if (profile) { emit("decode_pack_rpc", decodeStart); }
+    return decoded;
   }
 
   update(numSplats: number, indices: Uint32Array) {
@@ -506,6 +524,25 @@ export interface SplatPagerOptions {
   numFetchers?: number;
 }
 
+export interface SplatPageRequest {
+  splats: PagedSplats;
+  chunk: number;
+}
+
+export interface SplatPageRequestStatus {
+  requestedPages: number;
+  residentPages: number;
+  uploadedPages: number;
+  residentSplats: number;
+}
+
+type SplatPageResidency = {
+  page: number;
+  lru: number;
+  numSplats: number;
+  uploaded: boolean;
+};
+
 export class SplatPager {
   renderer: THREE.WebGLRenderer;
 
@@ -520,11 +557,11 @@ export class SplatPager {
   autoDrive: boolean;
   numFetchers: number;
   fetchPause = 0;
+  onLoadProfile?: (event: { stage: string; start: number; duration: number;
+    url: string; chunk: number; bytes?: number }) => void;
 
-  splatsChunkToPage: Map<
-    PagedSplats,
-    ({ page: number; lru: number } | undefined)[]
-  > = new Map();
+  splatsChunkToPage: Map<PagedSplats, (SplatPageResidency | undefined)[]> =
+    new Map();
   pageToSplatsChunk: (
     | { splats: PagedSplats; chunk: number; time: number }
     | undefined
@@ -561,6 +598,8 @@ export class SplatPager {
     data: PackedResult | ExtResult;
   }[];
   fetchPriority: { splats: PagedSplats; chunk: number }[];
+  private explicitRequests?: Map<PagedSplats, Set<number>>;
+  private explicitDrawSignatures = new WeakMap<PagedSplats, string>();
 
   packedTexture: dyno.DynoUsampler2DArray<
     "packedTexture",
@@ -1017,6 +1056,112 @@ export class SplatPager {
     return chunks[chunk];
   }
 
+  /**
+   * Drive an explicit page working set without invoking Spark's logical-tree
+   * traversal. Requests are ordered by priority and share this pager's GPU pool.
+   */
+  setPageRequests(requests: SplatPageRequest[]): SplatPageRequestStatus {
+    const seen = new Map<PagedSplats, Set<number>>();
+    const uniqueRequests: SplatPageRequest[] = [];
+    for (const request of requests) {
+      if (!Number.isInteger(request.chunk) || request.chunk < 0) {
+        throw new Error(`Invalid splat page index: ${request.chunk}`);
+      }
+      let chunks = seen.get(request.splats);
+      if (!chunks) {
+        chunks = new Set();
+        seen.set(request.splats, chunks);
+      }
+      if (!chunks.has(request.chunk)) {
+        chunks.add(request.chunk);
+        uniqueRequests.push(request);
+      }
+    }
+
+    // Only the admitted priority window may allocate GPU pages. Late fetches
+    // from an obsolete view must not evict this view's committed coverage.
+    this.fetchPriority = uniqueRequests.slice(0, this.maxPages);
+    this.explicitRequests = new Map();
+    for (const { splats, chunk } of this.fetchPriority) {
+      let chunks = this.explicitRequests.get(splats);
+      if (!chunks) {
+        chunks = new Set();
+        this.explicitRequests.set(splats, chunks);
+      }
+      chunks.add(chunk);
+    }
+    this.driveFetchers();
+    this.processFetched();
+
+    // The internal LOD renderer normally advances these queues. External page
+    // control has no LOD worker, so advance and upload them here instead.
+    this.consumeLodTreeUpdates();
+    this.processUploads();
+
+    let residentPages = 0;
+    let uploadedPages = 0;
+    let residentSplats = 0;
+    for (const [splats, requestedChunks] of seen) {
+      const residentChunks: SplatPageResidency[] = [];
+      for (const chunk of requestedChunks) {
+        const residency = this.getSplatsChunk(splats, chunk);
+        if (residency) {
+          residentPages += 1;
+          if (residency.uploaded) {
+            uploadedPages += 1;
+            residentSplats += residency.numSplats;
+            residentChunks.push(residency);
+          }
+        }
+      }
+
+      const numSplats = residentChunks.reduce(
+        (sum, residency) => sum + residency.numSplats,
+        0,
+      );
+      if (numSplats === 0) {
+        if (splats.numSplats !== 0) {
+          splats.update(0, new Uint32Array());
+        }
+        this.explicitDrawSignatures.delete(splats);
+        continue;
+      }
+
+      const signature = residentChunks.map(({ page, numSplats }) => `${page}:${numSplats}`).join(",");
+      if (splats.numSplats === numSplats && this.explicitDrawSignatures.get(splats) === signature) {
+        continue;
+      }
+
+      const rows = Math.ceil(numSplats / 16384);
+      const indices = new Uint32Array(rows * 16384);
+      let offset = 0;
+      for (const residency of residentChunks) {
+        const pageBase = residency.page * this.pageSplats;
+        for (let index = 0; index < residency.numSplats; index += 1) {
+          indices[offset++] = pageBase + index;
+        }
+      }
+      splats.update(numSplats, indices);
+      this.explicitDrawSignatures.set(splats, signature);
+    }
+
+    // A source that was selected on the previous call but is no longer in the
+    // working set must stop drawing immediately, even if its pages remain cached.
+    for (const splats of this.splatsChunkToPage.keys()) {
+      if (!seen.has(splats) && splats.numSplats !== 0) {
+        splats.update(0, new Uint32Array());
+        this.explicitDrawSignatures.delete(splats);
+      }
+    }
+
+    return {
+      requestedPages: uniqueRequests.length,
+      residentPages,
+      uploadedPages,
+      residentSplats,
+    };
+  }
+
   private insertSplatsChunkPage(
     splats: PagedSplats,
     chunk: number,
@@ -1033,12 +1178,12 @@ export class SplatPager {
     if (chunk >= chunks.length) {
       chunks.length = chunk + 1;
     }
-    const pageLru = { page, lru: now };
+    const pageLru = { page, lru: now, numSplats: 0, uploaded: false };
     chunks[chunk] = pageLru;
     this.pageLru.add(pageLru);
 
     this.pageToSplatsChunk[page] = { splats, chunk, time: performance.now() };
-    return this.pageToSplatsChunk[page];
+    return pageLru;
   }
 
   private removeSplatsChunkPage(
@@ -1393,18 +1538,23 @@ export class SplatPager {
         break;
       }
       const { splats, chunk, data } = fetched;
+      if (this.explicitRequests && !this.explicitRequests.get(splats)?.has(chunk)) {
+        continue;
+      }
 
       let page = this.allocatePage();
       if (page === undefined) {
         page = this.allocateFreeable();
         if (page === undefined) {
           // No pages available, stop for now
+          this.fetched.unshift(fetched);
           return;
         }
       }
 
-      this.insertSplatsChunkPage(splats, chunk, page, now);
+      const residency = this.insertSplatsChunkPage(splats, chunk, page, now);
       const { numSplats, extra } = data;
+      residency.numSplats = numSplats;
       this.lodTreeUpdates.push({
         splats,
         page,
@@ -1432,7 +1582,22 @@ export class SplatPager {
         break;
       }
       const { page, numSplats, packedArray, extArray, extra } = upload;
+      const uploadStart = this.onLoadProfile ? performance.now() : 0;
       this.uploadPage(page, packedArray, extra, extArray);
+      const splatsChunk = this.pageToSplatsChunk[page];
+      if (splatsChunk) {
+        this.onLoadProfile?.({ stage: "upload_submit_cpu", start: uploadStart,
+          duration: performance.now() - uploadStart,
+          url: splatsChunk.splats.rootUrl ?? "", chunk: splatsChunk.chunk });
+        const residency = this.getSplatsChunk(
+          splatsChunk.splats,
+          splatsChunk.chunk,
+        );
+        if (residency?.page === page) {
+          residency.numSplats = numSplats;
+          residency.uploaded = true;
+        }
+      }
     }
   }
 

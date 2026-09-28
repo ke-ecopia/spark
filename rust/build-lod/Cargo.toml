@@ -9,13 +9,15 @@ repository.workspace = true
 
 [features]
 default = ["gpu"]
-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
 anyhow.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 spark-lib = { path = "../spark-lib" }
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
-half = { workspace = true, optional = true }
+half.workspace = true
+glam.workspace = true
