@@ -126,7 +126,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         let mut decoder = MultiDecoder::new(splats, None, Some(source));
         read_file_chunks(source, &mut decoder)?;
         splats = decoder.into_splats();
-        splats.set_max_sh_degree(0);
+        splats.clamp_sh_degree(0);
         splats.remove_invalid();
     }
     for input in inputs { read(input, origin, &mut splats)?; }
@@ -244,7 +244,7 @@ mod tests {
         }
         decoder.finish().unwrap();
         let mut expected = decoder.into_splats();
-        expected.set_max_sh_degree(0);
+        expected.clamp_sh_degree(0);
         expected.remove_invalid();
         let mut actual = GsplatArray::new();
         read_base(bytes.as_slice(), &mut actual).unwrap();

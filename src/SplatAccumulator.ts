@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { FullScreenQuad } from "three/addons/postprocessing/Pass.js";
 import { Readback } from "./Readback";
-import { SplatEdit } from "./SplatEdit";
+import { type SplatEdit, isSplatEdit } from "./SplatEdit";
 import {
   type CovSplatGenerator,
   type GsplatGenerator,
@@ -186,6 +186,8 @@ export class SplatAccumulator {
   private saveRenderState(renderer: THREE.WebGLRenderer) {
     return {
       target: renderer.getRenderTarget(),
+      activeCubeFace: renderer.getActiveCubeFace(),
+      activeMipmapLevel: renderer.getActiveMipmapLevel(),
       xrEnabled: renderer.xr.enabled,
       autoClear: renderer.autoClear,
     };
@@ -195,11 +197,17 @@ export class SplatAccumulator {
     renderer: THREE.WebGLRenderer,
     state: {
       target: THREE.WebGLRenderTarget | null;
+      activeCubeFace: number;
+      activeMipmapLevel: number;
       xrEnabled: boolean;
       autoClear: boolean;
     },
   ) {
-    renderer.setRenderTarget(state.target);
+    renderer.setRenderTarget(
+      state.target,
+      state.activeCubeFace,
+      state.activeMipmapLevel,
+    );
     renderer.xr.enabled = state.xrEnabled;
     renderer.autoClear = state.autoClear;
   }
@@ -433,7 +441,7 @@ export class SplatAccumulator {
   prepareGenerate({
     renderer,
     scene,
-    time,
+    timer,
     camera,
     sortRadial,
     renderSize,
@@ -442,7 +450,7 @@ export class SplatAccumulator {
   }: {
     renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
-    time: number;
+    timer: THREE.Timer;
     camera: THREE.Camera;
     sortRadial: boolean;
     renderSize: THREE.Vector2;
@@ -459,8 +467,8 @@ export class SplatAccumulator {
     SplatAccumulator.viewDirUniform.value.copy(this.viewDirection);
     SplatAccumulator.sortRadialUniform.value = sortRadial;
 
-    this.time = time;
-    this.deltaTime = time - previous.time;
+    this.time = timer.getElapsed();
+    this.deltaTime = timer.getDelta();
 
     const allGenerators: SplatGenerator[] = [];
     scene.traverse((node) => {
@@ -473,7 +481,7 @@ export class SplatAccumulator {
 
     const globalEditsSet = new Set<SplatEdit>();
     scene.traverseVisible((node) => {
-      if (node instanceof SplatEdit) {
+      if (isSplatEdit(node)) {
         let ancestor = node.parent;
         while (ancestor != null && !(ancestor instanceof SplatMesh)) {
           ancestor = ancestor.parent;
@@ -615,7 +623,7 @@ export class SplatAccumulator {
               },
               statements: ({ inputs, outputs }) => {
                 if (this.extSplats) {
-                  return unindentLines(`
+                  return unindentLines(/* glsl */ `
                     int indexDiv8 = ${inputs.index} >> 3;
                     ivec3 coord = splatTexCoord(indexDiv8);
                     uvec4 packedData;
@@ -633,7 +641,7 @@ export class SplatAccumulator {
                     ${outputs.rgba8} = uintToVec4(data);
                   `);
                 }
-                return unindentLines(`
+                return unindentLines(/* glsl */ `
                   int indexDiv4 = ${inputs.index} >> 2;
                   ivec3 coord = splatTexCoord(indexDiv4);
                   uvec4 packedData = texelFetch(${inputs.extSplats1}, coord, 0);

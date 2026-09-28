@@ -1,7 +1,7 @@
-import { dyno } from '.';
-import { SplatSource } from './SplatMesh';
-import { ExtResult, PackedResult, RadMeta, SplatEncoding, SplatFileType } from './defines';
 import * as THREE from "three";
+import type { SplatSource } from "./SplatMesh";
+import { type ExtResult, type PackedResult, type RadMeta, type SplatEncoding, SplatFileType } from "./defines";
+import * as dyno from "./dyno";
 export interface PagedSplatsOptions {
     pager?: SplatPager;
     rootUrl?: string;
@@ -35,6 +35,7 @@ export declare class PagedSplats implements SplatSource {
     lodOpacity: dyno.DynoBool<"lodOpacity">;
     dynoNumSh: dyno.DynoInt<"numSh">;
     shMax: dyno.DynoVec3<THREE.Vector3, "shMax">;
+    readonly abortController: AbortController;
     constructor(options: PagedSplatsOptions);
     dispose(): void;
     setMaxSh(maxSh: number): void;
@@ -43,7 +44,9 @@ export declare class PagedSplats implements SplatSource {
         chunksStart: number;
     }>;
     chunkUrl(chunk: number): string;
-    fetchDecodeChunk(chunk: number): Promise<PackedResult | ExtResult>;
+    fetchDecodeChunk(chunk: number): Promise<ExtResult | PackedResult>;
+    /** Draw nothing until the next update(), keeping the indices texture allocated. */
+    clear(): void;
     update(numSplats: number, indices: Uint32Array): void;
     prepareFetchSplat(): void;
     getNumSplats(): number;
@@ -85,6 +88,11 @@ export interface SplatPagerOptions {
      * @default 3
      */
     numFetchers?: number;
+    /**
+     * Called after each chunk fetch attempt settles (success or failure);
+     * a render is needed to page in the chunk or retry.
+     */
+    onUpdate: () => void;
 }
 export interface SplatPageRequest {
     splats: PagedSplats;
@@ -103,15 +111,16 @@ type SplatPageResidency = {
     uploaded: boolean;
 };
 export declare class SplatPager {
-    renderer: THREE.WebGLRenderer;
-    extSplats: boolean;
-    maxPages: number;
-    maxSplats: number;
-    pageSplats: number;
-    maxSh: number;
+    readonly renderer: THREE.WebGLRenderer;
+    readonly extSplats: boolean;
+    readonly maxPages: number;
+    readonly maxSplats: number;
+    readonly pageSplats: number;
+    readonly maxSh: number;
     curSh: number;
     autoDrive: boolean;
     numFetchers: number;
+    onUpdate?: () => void;
     fetchPause: number;
     onLoadProfile?: (event: {
         stage: string;
@@ -127,26 +136,11 @@ export declare class SplatPager {
         chunk: number;
         time: number;
     } | undefined)[];
-    pageFreelist: number[];
-    pageLru: Set<{
-        page: number;
-        lru: number;
-    }>;
-    freeablePages: number[];
-    newUploads: {
-        page: number;
-        numSplats: number;
-        packedArray: Uint32Array;
-        extArray?: Uint32Array;
-        extra: Record<string, unknown>;
-    }[];
-    readyUploads: {
-        page: number;
-        numSplats: number;
-        packedArray: Uint32Array;
-        extArray?: Uint32Array;
-        extra: Record<string, unknown>;
-    }[];
+    private readonly pageFreelist;
+    private readonly pageLru;
+    private freeablePages;
+    private newUploads;
+    private readonly readyUploads;
     lodTreeUpdates: {
         splats: PagedSplats;
         page: number;
@@ -154,16 +148,8 @@ export declare class SplatPager {
         numSplats: number;
         lodTree?: Uint32Array;
     }[];
-    fetchers: {
-        splats: PagedSplats;
-        chunk: number;
-        promise: Promise<void>;
-    }[];
-    fetched: {
-        splats: PagedSplats;
-        chunk: number;
-        data: PackedResult | ExtResult;
-    }[];
+    private readonly fetchers;
+    private readonly fetched;
     fetchPriority: {
         splats: PagedSplats;
         chunk: number;
@@ -172,10 +158,12 @@ export declare class SplatPager {
     private explicitDrawSignatures;
     packedTexture: dyno.DynoUsampler2DArray<"packedTexture", THREE.DataArrayTexture>;
     extTexture: dyno.DynoUsampler2DArray<"extTexture", THREE.DataArrayTexture>;
-    sh1Texture: dyno.DynoUsampler2DArray<"sh1", THREE.DataArrayTexture>;
-    sh2Texture: dyno.DynoUsampler2DArray<"sh2", THREE.DataArrayTexture>;
-    sh3Texture: dyno.DynoUsampler2DArray<"sh3", THREE.DataArrayTexture>;
-    sh3TextureB: dyno.DynoUsampler2DArray<"sh3b", THREE.DataArrayTexture>;
+    readonly shTextures: [
+        dyno.DynoUsampler2DArray<"sh1", THREE.DataArrayTexture>,
+        dyno.DynoUsampler2DArray<"sh2", THREE.DataArrayTexture>,
+        dyno.DynoUsampler2DArray<"sh3", THREE.DataArrayTexture>,
+        dyno.DynoUsampler2DArray<"sh3b", THREE.DataArrayTexture>
+    ];
     readIndex: dyno.DynoBlock<{
         index: "int";
         numSplats: "int";
@@ -216,7 +204,6 @@ export declare class SplatPager {
     dispose(): void;
     private ensureShTextures;
     private allocatePage;
-    private freePage;
     getSplatsChunk(splats: PagedSplats, chunk: number): SplatPageResidency | undefined;
     /**
      * Drive an explicit page working set without invoking Spark's logical-tree
@@ -225,13 +212,23 @@ export declare class SplatPager {
     setPageRequests(requests: SplatPageRequest[]): SplatPageRequestStatus;
     private insertSplatsChunkPage;
     private removeSplatsChunkPage;
+    removeSplats(splats: PagedSplats): void;
     private uploadPage;
-    private getGlTexture;
     private newUint32ArrayTexture;
     driveFetchers(): void;
     private allocateFreeable;
     private processFetched;
     processUploads(): void;
+    /** True while chunk requests are in flight. */
+    isFetching(): boolean;
+    /**
+     * True while fetched chunks, uploads, or tree updates wait for Spark to
+     * consume them. Uploads already handed to Spark (flushed by its next LoD
+     * traverse via processUploads) are not counted.
+     */
+    hasQueued(): boolean;
+    /** True while chunks are being fetched or are waiting to be paged in. */
+    isPending(): boolean;
     consumeLodTreeUpdates(): {
         splats: PagedSplats;
         page: number;
@@ -244,12 +241,7 @@ export declare class SplatPager {
     static emptyIndicesTexture: THREE.DataTexture;
     static emptyPackedTexture: THREE.DataArrayTexture;
     static emptyExtTexture: THREE.DataArrayTexture;
-    static emptySh1Texture: THREE.DataArrayTexture;
-    static emptySh2Texture: THREE.DataArrayTexture;
-    static emptySh3Texture: THREE.DataArrayTexture;
-    static emptyExtSh1Texture: THREE.DataArrayTexture;
-    static emptyExtSh2Texture: THREE.DataArrayTexture;
-    static emptyExtSh3Texture: THREE.DataArrayTexture;
-    static emptyExtSh3BTexture: THREE.DataArrayTexture;
+    static emptyShTextures: readonly [THREE.DataArrayTexture, THREE.DataArrayTexture, THREE.DataArrayTexture];
+    static emptyExtShTextures: readonly [THREE.DataArrayTexture, THREE.DataArrayTexture, THREE.DataArrayTexture, THREE.DataArrayTexture];
 }
 export {};
