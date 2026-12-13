@@ -179,7 +179,11 @@ export class PagedSplats implements SplatSource {
     return this.rootUrl.replace(/-lod-0\./, `-lod-${chunk}.`);
   }
 
-  async fetchDecodeChunk(chunk: number) {
+  async fetchDecodeChunk(chunk: number, requestSignal?: AbortSignal, onDownloaded?: () => void) {
+    const signal = requestSignal
+      ? AbortSignal.any([this.abortController.signal, requestSignal])
+      : this.abortController.signal;
+    signal.throwIfAborted();
     let decodeBytes = undefined;
     const profile = this.pager?.onLoadProfile;
     let fetchStart = profile ? performance.now() : 0;
@@ -195,6 +199,8 @@ export class PagedSplats implements SplatSource {
         fetchStart = performance.now();
       }
       const { meta, chunksStart } = await this.getRadMeta();
+      // RAD metadata is shared by all pages; cancel only this page's work.
+      signal.throwIfAborted();
       if (profile) { emit("metadata_wait", fetchStart); fetchStart = performance.now(); }
       if (chunk < 0 || chunk >= meta.chunks.length) {
         throw new Error(
@@ -216,7 +222,7 @@ export class PagedSplats implements SplatSource {
           url: chunkUrl,
           requestHeader: this.requestHeader,
           withCredentials: this.withCredentials,
-          signal: this.abortController.signal,
+          signal,
         });
       } else {
         offset += chunksStart;
@@ -235,7 +241,7 @@ export class PagedSplats implements SplatSource {
             withCredentials: this.withCredentials,
             offset,
             bytes,
-            signal: this.abortController.signal,
+            signal,
           });
         } else {
           throw new Error("No url or fileBytes provided");
@@ -250,7 +256,7 @@ export class PagedSplats implements SplatSource {
           ? new Headers(this.requestHeader)
           : undefined,
         credentials: this.withCredentials ? "include" : "same-origin",
-        signal: this.abortController.signal,
+        signal,
       });
       const response = await fetch(request);
       if (!response.ok || !response.body) {
@@ -263,10 +269,13 @@ export class PagedSplats implements SplatSource {
       throw new Error("No url or fileBytes provided");
     }
 
+    signal.throwIfAborted();
     if (profile) { emit("fetch", fetchStart, decodeBytes?.byteLength); }
+    onDownloaded?.();
     const queueStart = profile ? performance.now() : 0;
     let decodeStart = queueStart;
     const decoded = await workerPool.withWorker(async (worker) => {
+      signal.throwIfAborted();
       if (profile) { emit("worker_queue", queueStart); decodeStart = performance.now(); }
       if (!this.pager) {
         throw new Error("PagedSplats.pager not set");
@@ -340,6 +349,7 @@ export class PagedSplats implements SplatSource {
       return lodSplats;
     });
     if (profile) { emit("decode_pack_rpc", decodeStart); }
+    signal.throwIfAborted();
     return decoded;
   }
 
@@ -530,11 +540,15 @@ export interface SplatPagerOptions {
    * @default true
    */
   autoDrive?: boolean;
+  /** Grace period for transiently obsolete explicit page requests (milliseconds). */
+  staleFetchGraceMs?: number;
   /**
    * Number of parallel chunk fetchers
    * @default 3
    */
   numFetchers?: number;
+  /** Additional in-flight decode jobs permitted beyond the download slots. Default 0. */
+  numDecodeAhead?: number;
   /**
    * Called after each chunk fetch attempt settles (success or failure);
    * a render is needed to page in the chunk or retry.
@@ -553,6 +567,8 @@ interface PageUpload {
 export interface SplatPageRequest {
   splats: PagedSplats;
   chunk: number;
+  /** Prefer caching displayed coverage over speculative pages; never pins a page. */
+  retainInCache?: boolean;
 }
 
 export interface SplatPageRequestStatus {
@@ -567,6 +583,7 @@ type SplatPageResidency = {
   lru: number;
   numSplats: number;
   uploaded: boolean;
+  presented?: boolean;
 };
 
 export class SplatPager {
@@ -582,8 +599,10 @@ export class SplatPager {
 
   autoDrive: boolean;
   numFetchers: number;
+  numDecodeAhead: number;
   onUpdate?: () => void;
   fetchPause = 0;
+  staleFetchGraceMs: number;
   onLoadProfile?: (event: { stage: string; start: number; duration: number;
     url: string; chunk: number; bytes?: number }) => void;
 
@@ -594,7 +613,7 @@ export class SplatPager {
     | undefined
   )[] = [];
   private readonly pageFreelist: number[];
-  private readonly pageLru: Set<{ page: number; lru: number }>;
+  private readonly pageLru: Set<{ page: number; lru: number; presented?: boolean }>;
   private freeablePages: number[];
   private newUploads: PageUpload[];
   private readonly readyUploads: PageUpload[];
@@ -606,13 +625,15 @@ export class SplatPager {
     lodTree?: Uint32Array;
   }[];
 
-  private readonly fetchers: { splats: PagedSplats; chunk: number }[];
+  private readonly fetchers: {
+    splats: PagedSplats; chunk: number; controller: AbortController; obsoleteAt?: number; decoding?: boolean;
+  }[];
   private readonly fetched: {
     splats: PagedSplats;
     chunk: number;
     data: PackedResult | ExtResult;
   }[];
-  fetchPriority: { splats: PagedSplats; chunk: number }[];
+  fetchPriority: SplatPageRequest[];
   private explicitRequests?: Map<PagedSplats, Set<number>>;
   private explicitDrawSignatures = new WeakMap<PagedSplats, string>();
 
@@ -669,7 +690,10 @@ export class SplatPager {
     this.curSh = 0;
 
     this.autoDrive = options.autoDrive ?? true;
+    this.staleFetchGraceMs = Math.max(0, options.staleFetchGraceMs ?? 200);
     this.numFetchers = options.numFetchers ?? 3;
+    this.numDecodeAhead = Number.isFinite(options.numDecodeAhead)
+      ? Math.max(0, Math.floor(options.numDecodeAhead!)) : 0;
     this.onUpdate = options.onUpdate;
 
     this.splatsChunkToPage = new Map();
@@ -900,6 +924,8 @@ export class SplatPager {
     this.autoDrive = false;
     this.numFetchers = 0;
     this.onUpdate = undefined;
+    for (const fetcher of this.fetchers) fetcher.controller.abort();
+    this.fetchers.length = 0;
 
     this.packedTexture.value.dispose();
     this.packedTexture.value.source.data = null;
@@ -971,7 +997,9 @@ export class SplatPager {
     // from an obsolete view must not evict this view's committed coverage.
     this.fetchPriority = uniqueRequests.slice(0, this.maxPages);
     this.explicitRequests = new Map();
-    for (const { splats, chunk } of this.fetchPriority) {
+    for (const { splats, chunk, retainInCache } of this.fetchPriority) {
+      const residency = this.getSplatsChunk(splats, chunk);
+      if (retainInCache && residency?.uploaded) residency.presented = true;
       let chunks = this.explicitRequests.get(splats);
       if (!chunks) {
         chunks = new Set();
@@ -1145,7 +1173,11 @@ export class SplatPager {
     // Fetches still in flight drop their chunk when they find themselves no
     // longer in `fetchers`. `fetchPriority` is stale until the next traverse,
     // so autoDrive must not start new fetches from it either.
-    removeWhere(this.fetchers, (f) => f.splats === splats);
+    removeWhere(this.fetchers, (f) => {
+      if (f.splats !== splats) return false;
+      f.controller.abort();
+      return true;
+    });
     removeWhere(this.fetchPriority, (p) => p.splats === splats);
     // Stop drawing indices into pages that no longer hold these splats.
     splats.clear();
@@ -1206,6 +1238,20 @@ export class SplatPager {
   }
 
   driveFetchers() {
+    // Reconcile only externally managed cuts. Legacy Spark traversal keeps its
+    // own priorities, and committed coverage is included in the explicit set.
+    if (this.explicitRequests) {
+      const now = performance.now();
+      for (const fetcher of this.fetchers) {
+        if (this.explicitRequests.get(fetcher.splats)?.has(fetcher.chunk)) {
+          fetcher.obsoleteAt = undefined;
+        } else {
+          fetcher.obsoleteAt ??= now;
+          if (now - fetcher.obsoleteAt < this.staleFetchGraceMs) continue;
+          fetcher.controller.abort();
+        }
+      }
+    }
     const needed = [];
     const overflow = [];
     let numPages = 0;
@@ -1234,21 +1280,29 @@ export class SplatPager {
         continue;
       }
 
-      if (numPages < this.maxPages && this.fetchers.length < this.numFetchers) {
+      const downloading = this.fetchers.filter(f => !f.decoding).length;
+      if (numPages < this.maxPages && downloading < this.numFetchers
+        && this.fetchers.length < this.numFetchers + this.numDecodeAhead) {
         numPages += 1;
 
         // Add self to active fetchers list
-        const fetcher = { splats, chunk };
+        const fetcher = { splats, chunk, controller: new AbortController(), decoding: false };
         this.fetchers.push(fetcher);
 
         const promise = splats
-          .fetchDecodeChunk(chunk)
+          .fetchDecodeChunk(chunk, fetcher.controller.signal, this.numDecodeAhead > 0 ? () => {
+            fetcher.decoding = true;
+            // Keep the job for deduplication/cancellation, but free its download
+            // slot. The total job cap bounds queued page buffers under slow decode.
+            if (this.autoDrive || this.explicitRequests) this.driveFetchers();
+          } : undefined)
           .then(
             async (data) => {
               // Drop the chunk if the originating PagedSplats was disposed, or
               // removed from the pager, while the fetch was in flight.
               if (
                 splats.abortController.signal.aborted ||
+                fetcher.controller.signal.aborted ||
                 !this.fetchers.includes(fetcher)
               ) {
                 return;
@@ -1264,9 +1318,8 @@ export class SplatPager {
             },
             async (error) => {
               // An AbortError can be expected in case the originating PagedSplat has been disposed.
-              if (error.name !== "AbortError") {
-                console.warn(error);
-              }
+              if (error.name === "AbortError") return;
+              console.warn(error);
               // NOTE: backoff is needed as the fetchPriority needs to change before
               //       reattempting makes sense. The SparkRenderer is responsible for this.
               const backoff = 250 + 500 * Math.random();
@@ -1313,7 +1366,11 @@ export class SplatPager {
       this.pageLru.delete(pageLru);
       this.pageLru.add(pageLru);
     }
-    this.freeablePages = Array.from(extraPages).map(({ page }) => page);
+    // Reclaim never-displayed intermediate pages first when a zoom reverses.
+    // All cached pages remain reclaimable; active requests are excluded above.
+    this.freeablePages = Array.from(extraPages)
+      .sort((a, b) => Number(!!a.presented) - Number(!!b.presented))
+      .map(({ page }) => page);
   }
 
   private allocateFreeable(): number | undefined {

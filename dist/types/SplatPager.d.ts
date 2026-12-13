@@ -44,7 +44,7 @@ export declare class PagedSplats implements SplatSource {
         chunksStart: number;
     }>;
     chunkUrl(chunk: number): string;
-    fetchDecodeChunk(chunk: number): Promise<ExtResult | PackedResult>;
+    fetchDecodeChunk(chunk: number, requestSignal?: AbortSignal, onDownloaded?: () => void): Promise<PackedResult | ExtResult>;
     /** Draw nothing until the next update(), keeping the indices texture allocated. */
     clear(): void;
     update(numSplats: number, indices: Uint32Array): void;
@@ -83,11 +83,15 @@ export interface SplatPagerOptions {
      * @default true
      */
     autoDrive?: boolean;
+    /** Grace period for transiently obsolete explicit page requests (milliseconds). */
+    staleFetchGraceMs?: number;
     /**
      * Number of parallel chunk fetchers
      * @default 3
      */
     numFetchers?: number;
+    /** Additional in-flight decode jobs permitted beyond the download slots. Default 0. */
+    numDecodeAhead?: number;
     /**
      * Called after each chunk fetch attempt settles (success or failure);
      * a render is needed to page in the chunk or retry.
@@ -97,6 +101,8 @@ export interface SplatPagerOptions {
 export interface SplatPageRequest {
     splats: PagedSplats;
     chunk: number;
+    /** Prefer caching displayed coverage over speculative pages; never pins a page. */
+    retainInCache?: boolean;
 }
 export interface SplatPageRequestStatus {
     requestedPages: number;
@@ -109,6 +115,7 @@ type SplatPageResidency = {
     lru: number;
     numSplats: number;
     uploaded: boolean;
+    presented?: boolean;
 };
 export declare class SplatPager {
     readonly renderer: THREE.WebGLRenderer;
@@ -120,8 +127,10 @@ export declare class SplatPager {
     curSh: number;
     autoDrive: boolean;
     numFetchers: number;
+    numDecodeAhead: number;
     onUpdate?: () => void;
     fetchPause: number;
+    staleFetchGraceMs: number;
     onLoadProfile?: (event: {
         stage: string;
         start: number;
@@ -150,10 +159,7 @@ export declare class SplatPager {
     }[];
     private readonly fetchers;
     private readonly fetched;
-    fetchPriority: {
-        splats: PagedSplats;
-        chunk: number;
-    }[];
+    fetchPriority: SplatPageRequest[];
     private explicitRequests?;
     private explicitDrawSignatures;
     packedTexture: dyno.DynoUsampler2DArray<"packedTexture", THREE.DataArrayTexture>;
