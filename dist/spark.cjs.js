@@ -12219,10 +12219,8 @@ class SplatLoader extends THREE.Loader {
     lodAbove,
     lodBase
   }) {
-    if (fileBytes instanceof ArrayBuffer) {
-      fileBytes = new Uint8Array(fileBytes);
-    }
-    const resolvedURL = fileBytes ? void 0 : this.manager.resolveURL((this.path ?? "") + (url ?? ""));
+    const inputBytes = fileBytes instanceof ArrayBuffer ? new Uint8Array(fileBytes) : fileBytes;
+    const resolvedURL = inputBytes ? void 0 : this.manager.resolveURL((this.path ?? "") + (url ?? ""));
     let readStream = stream == null ? void 0 : stream.getReader();
     this.manager.itemStart(resolvedURL ?? "");
     workerPool.withWorker(async (worker) => {
@@ -12269,7 +12267,7 @@ class SplatLoader extends THREE.Loader {
           url: basedUrl,
           requestHeader: this.requestHeader,
           withCredentials: this.withCredentials,
-          fileBytes: fileBytes == null ? void 0 : fileBytes.slice(),
+          fileBytes: inputBytes == null ? void 0 : inputBytes.slice(),
           fileType,
           pathName: resolvedURL || fileName,
           chunked: stream !== void 0,
