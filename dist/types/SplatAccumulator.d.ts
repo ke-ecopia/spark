@@ -18,8 +18,10 @@ export declare class SplatAccumulator {
     deltaTime: number;
     viewToWorld: THREE.Matrix4;
     viewOrigin: THREE.Vector3;
+    packedOrigin: THREE.Vector3;
     viewDirection: THREE.Vector3;
     static viewCenterUniform: DynoVec3<THREE.Vector3, "value">;
+    static packedOriginUniform: DynoVec3<THREE.Vector3, "value">;
     static viewDirUniform: DynoVec3<THREE.Vector3, "value">;
     static sortRadialUniform: DynoBool<string>;
     maxSplats: number;
@@ -69,11 +71,12 @@ export declare class SplatAccumulator {
     }): {
         nextBase: number;
     };
-    prepareGenerate({ renderer, scene, timer, camera, sortRadial, renderSize, previous, lodInstances, }: {
+    prepareGenerate({ renderer, scene, timer, camera, packedOrigin, sortRadial, renderSize, previous, lodInstances, }: {
         renderer: THREE.WebGLRenderer;
         scene: THREE.Scene;
         timer: THREE.Timer;
         camera: THREE.Camera;
+        packedOrigin?: THREE.Vector3;
         sortRadial: boolean;
         renderSize: THREE.Vector2;
         previous: SplatAccumulator;

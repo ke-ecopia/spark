@@ -60,8 +60,10 @@ export class SplatAccumulator {
   deltaTime = 0;
   viewToWorld = new THREE.Matrix4();
   viewOrigin = new THREE.Vector3();
+  packedOrigin = new THREE.Vector3();
   viewDirection = new THREE.Vector3();
   static viewCenterUniform = new DynoVec3({ value: new THREE.Vector3() });
+  static packedOriginUniform = new DynoVec3({ value: new THREE.Vector3() });
   static viewDirUniform = new DynoVec3({ value: new THREE.Vector3() });
   static sortRadialUniform = new DynoBool({ value: true });
   maxSplats = 0;
@@ -259,9 +261,9 @@ export class SplatAccumulator {
           } else {
             if (!this.covSplats) {
               if (generator) {
-                const centerSubView = sub(
+                const packedCenter = sub(
                   splitGsplat(generator.outputs.gsplat).outputs.center,
-                  SplatAccumulator.viewCenterUniform,
+                  SplatAccumulator.packedOriginUniform,
                 );
                 // Use expanded LoD opacity encoding
                 const halfAlpha = mul(
@@ -270,7 +272,7 @@ export class SplatAccumulator {
                 );
                 const gsplat = combineGsplat({
                   gsplat: generator.outputs.gsplat,
-                  center: centerSubView,
+                  center: packedCenter,
                   opacity: halfAlpha,
                 });
                 const output = outputPackedSplat(
@@ -290,9 +292,9 @@ export class SplatAccumulator {
               } else {
                 throw new Error("Generator must be provided");
               }
-              const centerSubView = sub(
+              const packedCenter = sub(
                 splitCovSplat(covsplat).outputs.center,
-                SplatAccumulator.viewCenterUniform,
+                SplatAccumulator.packedOriginUniform,
               );
               const halfAlpha = mul(
                 splitCovSplat(covsplat).outputs.opacity,
@@ -300,7 +302,7 @@ export class SplatAccumulator {
               );
               covsplat = combineCovSplat({
                 covsplat,
-                center: centerSubView,
+                center: packedCenter,
                 opacity: halfAlpha,
               });
               const output = outputCovSplat(
@@ -443,6 +445,7 @@ export class SplatAccumulator {
     scene,
     timer,
     camera,
+    packedOrigin,
     sortRadial,
     renderSize,
     previous,
@@ -452,6 +455,7 @@ export class SplatAccumulator {
     scene: THREE.Scene;
     timer: THREE.Timer;
     camera: THREE.Camera;
+    packedOrigin?: THREE.Vector3;
     sortRadial: boolean;
     renderSize: THREE.Vector2;
     previous: SplatAccumulator;
@@ -463,6 +467,10 @@ export class SplatAccumulator {
     this.viewToWorld.copy(camera.matrixWorld);
     camera.getWorldPosition(this.viewOrigin);
     camera.getWorldDirection(this.viewDirection);
+    // The displayed buffer can lag behind the camera. Store its encoding
+    // origin with the buffer; depth sorting still uses the actual eye.
+    this.packedOrigin.copy(packedOrigin ?? this.viewOrigin);
+    SplatAccumulator.packedOriginUniform.value.copy(this.packedOrigin);
     SplatAccumulator.viewCenterUniform.value.copy(this.viewOrigin);
     SplatAccumulator.viewDirUniform.value.copy(this.viewDirection);
     SplatAccumulator.sortRadialUniform.value = sortRadial;

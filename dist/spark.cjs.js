@@ -13202,6 +13202,7 @@ const _SplatAccumulator = class _SplatAccumulator {
     this.deltaTime = 0;
     this.viewToWorld = new THREE__namespace.Matrix4();
     this.viewOrigin = new THREE__namespace.Vector3();
+    this.packedOrigin = new THREE__namespace.Vector3();
     this.viewDirection = new THREE__namespace.Vector3();
     this.maxSplats = 0;
     this.numSplats = 0;
@@ -13340,9 +13341,9 @@ const _SplatAccumulator = class _SplatAccumulator {
           } else {
             if (!this.covSplats) {
               if (generator) {
-                const centerSubView = sub(
+                const packedCenter2 = sub(
                   splitGsplat(generator.outputs.gsplat).outputs.center,
-                  _SplatAccumulator.viewCenterUniform
+                  _SplatAccumulator.packedOriginUniform
                 );
                 const halfAlpha = mul(
                   splitGsplat(generator.outputs.gsplat).outputs.opacity,
@@ -13350,7 +13351,7 @@ const _SplatAccumulator = class _SplatAccumulator {
                 );
                 const gsplat = combineGsplat({
                   gsplat: generator.outputs.gsplat,
-                  center: centerSubView,
+                  center: packedCenter2,
                   opacity: halfAlpha
                 });
                 const output = outputPackedSplat(
@@ -13370,9 +13371,9 @@ const _SplatAccumulator = class _SplatAccumulator {
               } else {
                 throw new Error("Generator must be provided");
               }
-              const centerSubView = sub(
+              const packedCenter2 = sub(
                 splitCovSplat(covsplat).outputs.center,
-                _SplatAccumulator.viewCenterUniform
+                _SplatAccumulator.packedOriginUniform
               );
               const halfAlpha = mul(
                 splitCovSplat(covsplat).outputs.opacity,
@@ -13380,7 +13381,7 @@ const _SplatAccumulator = class _SplatAccumulator {
               );
               covsplat = combineCovSplat({
                 covsplat,
-                center: centerSubView,
+                center: packedCenter2,
                 opacity: halfAlpha
               });
               const output = outputCovSplat(
@@ -13484,6 +13485,7 @@ const _SplatAccumulator = class _SplatAccumulator {
     scene,
     timer,
     camera,
+    packedOrigin,
     sortRadial,
     renderSize,
     previous,
@@ -13493,6 +13495,8 @@ const _SplatAccumulator = class _SplatAccumulator {
     this.viewToWorld.copy(camera.matrixWorld);
     camera.getWorldPosition(this.viewOrigin);
     camera.getWorldDirection(this.viewDirection);
+    this.packedOrigin.copy(packedOrigin ?? this.viewOrigin);
+    _SplatAccumulator.packedOriginUniform.value.copy(this.packedOrigin);
     _SplatAccumulator.viewCenterUniform.value.copy(this.viewOrigin);
     _SplatAccumulator.viewDirUniform.value.copy(this.viewDirection);
     _SplatAccumulator.sortRadialUniform.value = sortRadial;
@@ -13704,6 +13708,7 @@ const _SplatAccumulator = class _SplatAccumulator {
   }
 };
 _SplatAccumulator.viewCenterUniform = new DynoVec3({ value: new THREE__namespace.Vector3() });
+_SplatAccumulator.packedOriginUniform = new DynoVec3({ value: new THREE__namespace.Vector3() });
 _SplatAccumulator.viewDirUniform = new DynoVec3({ value: new THREE__namespace.Vector3() });
 _SplatAccumulator.sortRadialUniform = new DynoBool({ value: true });
 _SplatAccumulator.emptyTexture = (() => {
@@ -14085,7 +14090,7 @@ const _SparkRenderer = class _SparkRenderer extends THREE__namespace.Mesh {
     geometry.instanceCount = spark.activeSplats;
     const accumToWorld = new THREE__namespace.Matrix4();
     if (!spark.display.extSplats) {
-      accumToWorld.makeTranslation(spark.display.viewOrigin);
+      accumToWorld.makeTranslation(spark.display.packedOrigin);
     }
     const cameraToWorld = camera.matrixWorld.clone();
     const worldToCamera = cameraToWorld.invert();
@@ -14188,6 +14193,7 @@ const _SparkRenderer = class _SparkRenderer extends THREE__namespace.Mesh {
       scene,
       timer: this.timer,
       camera,
+      packedOrigin: this.packedOrigin,
       sortRadial: this.sortRadial ?? true,
       renderSize: this.renderSize,
       previous: this.current,
@@ -14205,7 +14211,8 @@ const _SparkRenderer = class _SparkRenderer extends THREE__namespace.Mesh {
       }
     }
     let doUpdate = true;
-    const needsUpdate = viewChanged || version !== this.current.version;
+    const packingChanged = !this.accumExtSplats && !(this.packedOrigin ?? this.current.viewOrigin).equals(this.current.packedOrigin);
+    const needsUpdate = viewChanged || packingChanged || version !== this.current.version;
     const mappingUpdated = mappingVersion !== this.display.mappingVersion;
     if (autoUpdate && !needsUpdate) {
       doUpdate = false;

@@ -317,6 +317,8 @@ export declare class SparkRenderer extends THREE.Mesh {
     minPixelRadius: number;
     maxPixelRadius: number;
     accumExtSplats: boolean;
+    /** World origin for packed half-float centers. Defaults to camera-relative. */
+    packedOrigin?: THREE.Vector3;
     covSplats: boolean;
     minAlpha: number;
     enable2DGS: boolean;

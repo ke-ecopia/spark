@@ -344,6 +344,8 @@ export class SparkRenderer extends THREE.Mesh {
   minPixelRadius: number;
   maxPixelRadius: number;
   accumExtSplats: boolean;
+  /** World origin for packed half-float centers. Defaults to camera-relative. */
+  packedOrigin?: THREE.Vector3;
   covSplats: boolean;
   minAlpha: number;
   enable2DGS: boolean;
@@ -826,7 +828,7 @@ export class SparkRenderer extends THREE.Mesh {
 
     const accumToWorld = new THREE.Matrix4();
     if (!spark.display.extSplats) {
-      accumToWorld.makeTranslation(spark.display.viewOrigin);
+      accumToWorld.makeTranslation(spark.display.packedOrigin);
     }
     const cameraToWorld = camera.matrixWorld.clone();
     const worldToCamera = cameraToWorld.invert();
@@ -963,6 +965,7 @@ export class SparkRenderer extends THREE.Mesh {
         scene,
         timer: this.timer,
         camera,
+        packedOrigin: this.packedOrigin,
         sortRadial: this.sortRadial ?? true,
         renderSize: this.renderSize,
         previous: this.current,
@@ -990,7 +993,9 @@ export class SparkRenderer extends THREE.Mesh {
     }
 
     let doUpdate = true;
-    const needsUpdate = viewChanged || version !== this.current.version;
+    const packingChanged = !this.accumExtSplats &&
+      !(this.packedOrigin ?? this.current.viewOrigin).equals(this.current.packedOrigin);
+    const needsUpdate = viewChanged || packingChanged || version !== this.current.version;
     const mappingUpdated = mappingVersion !== this.display.mappingVersion;
 
     if (autoUpdate && !needsUpdate) {
