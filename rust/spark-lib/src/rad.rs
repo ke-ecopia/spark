@@ -1575,6 +1575,14 @@ impl<T: SplatReceiver> RadDecoder<T> {
                 max_sh_degree: chunk_meta.max_sh.unwrap_or(0),
                 lod_tree: chunk_meta.lod_tree.unwrap_or(false),
             })?;
+            // A standalone RADC can carry LOD opacity without a Spark tree.
+            // Packed receivers need the wider alpha range before the first write.
+            if chunk_meta.splat_encoding.as_ref().and_then(|e| e.lod_opacity) == Some(true) {
+                self.splats.set_encoding(&SetSplatEncoding {
+                    lod_opacity: Some(true),
+                    ..Default::default()
+                })?;
+            }
         }
 
         self.prop_index = 0;
@@ -1855,6 +1863,42 @@ mod opacity_tests {
     fn metadata(bytes: &[u8]) -> serde_json::Value {
         let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
         serde_json::from_slice(&bytes[8..8 + len]).unwrap()
+    }
+
+    #[derive(Default)]
+    struct AlphaProbe {
+        wide: bool,
+        alpha: Option<f32>,
+    }
+
+    impl SplatReceiver for AlphaProbe {
+        fn set_encoding(&mut self, encoding: &SetSplatEncoding) -> anyhow::Result<()> {
+            self.wide = encoding.lod_opacity.unwrap_or(false);
+            Ok(())
+        }
+        fn set_opacity(&mut self, _: usize, _: usize, values: &[f32]) {
+            self.alpha = Some(values[0].min(if self.wide { 2.0 } else { 1.0 }));
+        }
+        fn set_batch(&mut self, _: usize, _: usize, _: &crate::decoder::SplatProps) { unreachable!() }
+        fn set_center(&mut self, _: usize, _: usize, _: &[f32]) {}
+        fn set_rgb(&mut self, _: usize, _: usize, _: &[f32]) {}
+        fn set_rgba(&mut self, _: usize, _: usize, _: &[f32]) {}
+        fn set_scale(&mut self, _: usize, _: usize, _: &[f32]) {}
+        fn set_quat(&mut self, _: usize, _: usize, _: &[f32]) {}
+    }
+
+    #[test]
+    fn standalone_chunk_sets_alpha_range_before_packing() {
+        for wide in [false, true] {
+            let mut encoder = encoder().with_lod_opacity(wide);
+            let chunks = encoder.encode_with_chunks(&mut Vec::new(), "page-").unwrap();
+            let mut decoder = RadDecoder::new(AlphaProbe::default());
+            decoder.push(&chunks[0].1).unwrap();
+            decoder.finish().unwrap();
+            assert_eq!(decoder.splats.wide, wide);
+            let expected = if wide { 1.5 } else { 1.0 };
+            assert!((decoder.splats.alpha.unwrap() - expected).abs() < 0.01);
+        }
     }
 
     #[test]

@@ -91,9 +91,11 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut threshold = None;
     let mut construction_limit = None;
     let mut page_order = "morton";
+    let mut lod_opacity = false;
     for arg in args {
         if arg == "--aggregation-tile" { continue; }
         if arg == "--base-stdin" { base_stdin = true; continue; }
+        if arg == "--lod-opacity" { lod_opacity = true; continue; }
         if let Some(value) = arg.strip_prefix("--page-order=") {
             anyhow::ensure!(matches!(value, "morton" | "spatial-xy"), "Invalid page order: {}", value);
             page_order = value;
@@ -112,6 +114,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         else { anyhow::bail!("Unknown aggregation argument: {}", arg); }
     }
     let origin = origin.ok_or_else(|| anyhow::anyhow!("--origin required"))?;
+    anyhow::ensure!(!lod_opacity || encode.is_some(), "--lod-opacity requires --encode");
     anyhow::ensure!(page_order == "morton" || encode.is_some(), "--page-order=spatial-xy requires --encode");
     anyhow::ensure!((usize::from(!inputs.is_empty()) + usize::from(source.is_some()) + usize::from(base_stdin) == 1)
         && (output.is_some() ^ encode.is_some()), "Supply inputs or rebased source and exactly one output/encode");
@@ -152,7 +155,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             lod_frontier::spatially_order_indices(&splats, &indices)
         };
         splats = splats.new_from_index_map(&ordered);
-        let options = BuildLodOptions { output: BuildLodOutput::RadChunked, max_sh: Some(0), inflate: true, ..Default::default() };
+        let options = BuildLodOptions { output: BuildLodOutput::RadChunked, max_sh: Some(0), inflate: !lod_opacity, ..Default::default() };
         let mut description = serde_json::Map::new();
         if page_order != "morton" { description.insert("page_order".into(), page_order.into()); }
         encode_output(splats, encode.unwrap(), &options, description, true);
@@ -164,7 +167,9 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn experimental_page_order_is_validated_before_io() {
+    fn encode_options_are_validated_before_io() {
+        let args = ["--origin=0,0,0", "--lod-opacity", "--output=unused"].map(str::to_string);
+        assert!(run(&args).unwrap_err().to_string().contains("requires --encode"));
         let args = ["--page-order=unknown"].map(str::to_string);
         assert!(run(&args).unwrap_err().to_string().contains("Invalid page order"));
         let args = ["--origin=0,0,0", "--page-order=spatial-xy", "--output=unused"].map(str::to_string);
@@ -215,6 +220,24 @@ mod tests {
         expected.sort(); actual.sort(); assert_eq!(expected, actual);
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn linear_ply_preserves_excess_mass() {
+        let mut ply = String::from("ply\nformat binary_little_endian 1.0\nelement vertex 1\n");
+        for name in ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity_linear",
+                     "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"] {
+            ply += &format!("property float {name}\n");
+        }
+        ply += "end_header\n";
+        let mut record = [0.0f32; 14];
+        record[6] = 1.5;
+        record[10] = 1.0;
+        let mut decoder = MultiDecoder::new(GsplatArray::new(), None, Some("linear.ply"));
+        decoder.push(ply.as_bytes()).unwrap();
+        decoder.push(&record.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(decoder.into_splats().splats[0].opacity.to_f32(), 1.5);
+    }
+
     #[test]
     fn binary_source_matches_ply_packing_and_filtering() {
         let mut records = Vec::new();

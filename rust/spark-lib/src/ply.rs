@@ -175,8 +175,14 @@ impl<T: SplatReceiver> PlyDecoder<T> {
                 for d in 0..3 {
                     state.out_center[i3 + d] = state.xyz[d].get_f32(&self.buffer, base);
                 }
-                let op_logistic = state.op_logi.get_f32(&self.buffer, base);
-                state.out_opacity[i] = 1.0 / (1.0 + (-op_logistic).exp());
+                let opacity = state.opacity.get_f32(&self.buffer, base);
+                state.out_opacity[i] = if state.linear_opacity {
+                    // Uniform LOD stores linear mass, including values above unity.
+                    anyhow::ensure!((0.0..=65504.0).contains(&opacity), "Invalid opacity_linear");
+                    opacity
+                } else {
+                    1.0 / (1.0 + (-opacity).exp())
+                };
                 for d in 0..3 {
                     state.out_rgb[i3 + d] = 0.5 + state.f_dc[d].get_f32(&self.buffer, base) * SH_C0;
                 }
@@ -892,7 +898,8 @@ struct PlyDecoderState {
     xyz: [PlyProperty; 3],
     scale: [PlyProperty; 3],
     rot: [PlyProperty; 4],
-    op_logi: PlyProperty,
+    opacity: PlyProperty,
+    linear_opacity: bool,
     f_dc: [PlyProperty; 3],
     max_sh_degree: usize,
     sh1: Option<[PlyProperty; 9]>,
@@ -927,7 +934,9 @@ impl PlyDecoderState {
             *properties.get("rot_3").ok_or(anyhow!("Missing rot_2 property"))?,
             *properties.get("rot_0").ok_or(anyhow!("Missing rot_3 property"))?,
         ];
-        let op_logi = *properties.get("opacity").ok_or(anyhow!("Missing opacity property"))?;
+        let linear_opacity = properties.contains_key("opacity_linear");
+        let opacity = *properties.get("opacity_linear").or_else(|| properties.get("opacity"))
+            .ok_or(anyhow!("Missing opacity property"))?;
         let f_dc = [
             *properties.get("f_dc_0").ok_or(anyhow!("Missing f_dc_0 property"))?,
             *properties.get("f_dc_1").ok_or(anyhow!("Missing f_dc_1 property"))?,
@@ -982,7 +991,8 @@ impl PlyDecoderState {
             xyz,
             scale,
             rot,
-            op_logi,
+            opacity,
+            linear_opacity,
             f_dc,
             max_sh_degree,
             sh1,
