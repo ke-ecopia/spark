@@ -1,9 +1,11 @@
-//! SH0 build intermediates, before opacity encoding or render-scale inflation.
+//! Build intermediates, before opacity encoding or render-scale inflation.
 use super::*;
 use spark_lib::gsplat::Gsplat;
 use half::f16;
 
 const MAGIC: &[u8; 8] = b"GSAGG001";
+// Same 68-byte base followed by 15 RGB triplets in Gsplat's native half precision.
+const MAGIC_SH3: &[u8; 8] = b"GSAGG003";
 
 fn read_base(mut file: impl Read, splats: &mut GsplatArray) -> anyhow::Result<()> {
     let mut header = [0u8; 16];
@@ -35,10 +37,12 @@ fn read(path: &str, origin: [f64; 3], splats: &mut GsplatArray) -> anyhow::Resul
     let mut file = BufReader::new(File::open(path)?);
     let mut magic = [0; 8];
     file.read_exact(&mut magic)?;
-    anyhow::ensure!(&magic == MAGIC, "Invalid aggregation schema");
+    let sh3 = splats.max_sh_degree == 3;
+    anyhow::ensure!(&magic == if sh3 { MAGIC_SH3 } else { MAGIC }, "Unexpected aggregation SH schema");
     file.read_exact(&mut magic)?;
     let count = u64::from_le_bytes(magic);
-    anyhow::ensure!(fs::metadata(path)?.len() == 16 + count.checked_mul(68).ok_or_else(|| anyhow::anyhow!("size overflow"))?, "Invalid aggregation length");
+    let stride = if sh3 { 158 } else { 68 };
+    anyhow::ensure!(count.checked_mul(stride).and_then(|v| v.checked_add(16)) == Some(fs::metadata(path)?.len()), "Invalid aggregation length");
     for _ in 0..count {
         let mut center = [0f32; 3];
         for d in 0..3 {
@@ -61,20 +65,42 @@ fn read(path: &str, origin: [f64; 3], splats: &mut GsplatArray) -> anyhow::Resul
             ln_scales: [values[4], values[5], values[6]].map(f16::from_f32),
             quaternion: [values[7], values[8], values[9], values[10]].map(f16::from_f32),
         });
+        if sh3 {
+            let mut coeff = [[f16::ZERO; 3]; 15];
+            for v in coeff.iter_mut().flatten() {
+                let mut bytes = [0; 2];
+                file.read_exact(&mut bytes)?;
+                *v = f16::from_le_bytes(bytes);
+                anyhow::ensure!(v.is_finite(), "Non-finite SH coefficient");
+            }
+            splats.sh1.push(spark_lib::gsplat::GsplatSH1(coeff[..3].try_into()?));
+            splats.sh2.push(spark_lib::gsplat::GsplatSH2(coeff[3..8].try_into()?));
+            splats.sh3.push(spark_lib::gsplat::GsplatSH3(coeff[8..].try_into()?));
+        }
     }
     Ok(())
 }
 
 fn write(path: &str, origin: [f64; 3], splats: &GsplatArray) -> anyhow::Result<()> {
+    let sh3 = splats.max_sh_degree == 3;
+    anyhow::ensure!(splats.max_sh_degree == 0 || (sh3 &&
+        [splats.sh1.len(), splats.sh2.len(), splats.sh3.len()] == [splats.splats.len(); 3]),
+        "Expected SH0 or complete SH3 intermediates");
     let mut file = BufWriter::new(File::create(path)?);
-    file.write_all(MAGIC)?;
+    file.write_all(if sh3 { MAGIC_SH3 } else { MAGIC })?;
     file.write_all(&(splats.splats.len() as u64).to_le_bytes())?;
-    for splat in &splats.splats {
+    for (i, splat) in splats.splats.iter().enumerate() {
         for (d, value) in splat.center.to_array().iter().enumerate() {
             file.write_all(&(*value as f64 + origin[d]).to_le_bytes())?;
         }
         for value in std::iter::once(splat.opacity).chain(splat.rgb).chain(splat.ln_scales).chain(splat.quaternion) {
             file.write_all(&value.to_f32().to_le_bytes())?;
+        }
+        if sh3 {
+            for v in splats.sh1[i].0.iter().chain(&splats.sh2[i].0).chain(&splats.sh3[i].0).flatten() {
+                anyhow::ensure!(v.is_finite(), "Non-finite SH coefficient");
+                file.write_all(&v.to_le_bytes())?;
+            }
         }
     }
     file.flush()?;
@@ -92,10 +118,14 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let mut construction_limit = None;
     let mut page_order = "morton";
     let mut lod_opacity = false;
+    let mut native_sh3 = false;
+    let mut aggregation_sh3 = false;
     for arg in args {
         if arg == "--aggregation-tile" { continue; }
         if arg == "--base-stdin" { base_stdin = true; continue; }
         if arg == "--lod-opacity" { lod_opacity = true; continue; }
+        if arg == "--native-sh=3" { native_sh3 = true; continue; }
+        if arg == "--aggregation-sh=3" { aggregation_sh3 = true; continue; }
         if let Some(value) = arg.strip_prefix("--page-order=") {
             anyhow::ensure!(matches!(value, "morton" | "spatial-xy"), "Invalid page order: {}", value);
             page_order = value;
@@ -114,6 +144,10 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
         else { anyhow::bail!("Unknown aggregation argument: {}", arg); }
     }
     let origin = origin.ok_or_else(|| anyhow::anyhow!("--origin required"))?;
+    anyhow::ensure!(!native_sh3 || (source.is_some() && encode.is_some()),
+        "Native SH3 requires --source and --encode; aggregation intermediates are SH0");
+    anyhow::ensure!(!aggregation_sh3 || (!native_sh3 && !base_stdin && threshold.unwrap_or(0.0) == 0.0),
+        "SH3 aggregation requires original PLY or SH3 intermediates and Uniform merging");
     anyhow::ensure!(!lod_opacity || encode.is_some(), "--lod-opacity requires --encode");
     anyhow::ensure!(page_order == "morton" || encode.is_some(), "--page-order=spatial-xy requires --encode");
     anyhow::ensure!((usize::from(!inputs.is_empty()) + usize::from(source.is_some()) + usize::from(base_stdin) == 1)
@@ -123,13 +157,17 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             && threshold.is_some_and(|t| t.is_finite() && t > 0.0 && limit >= t),
             "--construction-limit requires aggregation output and a positive threshold <= limit");
     }
-    let mut splats = GsplatArray::new();
+    let mut splats = GsplatArray::new_capacity(0, if aggregation_sh3 { 3 } else { 0 });
     if base_stdin { read_base(BufReader::new(std::io::stdin().lock()), &mut splats)?; }
     if let Some(source) = source {
         let mut decoder = MultiDecoder::new(splats, None, Some(source));
         read_file_chunks(source, &mut decoder)?;
         splats = decoder.into_splats();
-        splats.clamp_sh_degree(0);
+        if native_sh3 || aggregation_sh3 {
+            anyhow::ensure!(TsplatArray::max_sh_degree(&splats) == 3, "Expected SH3 source");
+        } else {
+            splats.clamp_sh_degree(0);
+        }
         splats.remove_invalid();
     }
     for input in inputs { read(input, origin, &mut splats)?; }
@@ -155,7 +193,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
             lod_frontier::spatially_order_indices(&splats, &indices)
         };
         splats = splats.new_from_index_map(&ordered);
-        let options = BuildLodOptions { output: BuildLodOutput::RadChunked, max_sh: Some(0), inflate: !lod_opacity, ..Default::default() };
+        let options = BuildLodOptions { output: BuildLodOutput::RadChunked, max_sh: Some(if native_sh3 || aggregation_sh3 { 3 } else { 0 }), inflate: !lod_opacity, ..Default::default() };
         let mut description = serde_json::Map::new();
         if page_order != "morton" { description.insert("page_order".into(), page_order.into()); }
         encode_output(splats, encode.unwrap(), &options, description, true);
@@ -343,6 +381,23 @@ mod tests {
         assert_eq!(a.splats[0].center, b.splats[0].center);
         assert_eq!(a.splats[0].opacity, b.splats[0].opacity);
         assert_eq!(a.splats[0].ln_scales, b.splats[0].ln_scales);
+        assert!(read(path, origin, &mut GsplatArray::new_capacity(0, 3)).is_err());
+        a.max_sh_degree = 3;
+        let rgb = |i: usize| [i as f32, -0.25, 0.625].map(f16::from_f32);
+        a.sh1.push(spark_lib::gsplat::GsplatSH1(std::array::from_fn(rgb)));
+        a.sh2.push(spark_lib::gsplat::GsplatSH2(std::array::from_fn(rgb)));
+        a.sh3.push(spark_lib::gsplat::GsplatSH3(std::array::from_fn(rgb)));
+        write(path, origin, &a).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().len(), 16 + 158);
+        assert!(read(path, origin, &mut GsplatArray::new()).is_err());
+        let mut full = GsplatArray::new_capacity(0, 3);
+        for i in 0..2 {
+            read(path, origin, &mut full).unwrap();
+            assert_eq!(full.splats[i].opacity, a.splats[0].opacity);
+            assert_eq!(full.sh1[i].0, a.sh1[0].0);
+            assert_eq!(full.sh2[i].0, a.sh2[0].0);
+            assert_eq!(full.sh3[i].0, a.sh3[0].0);
+        }
         fs::remove_file(path).unwrap();
     }
 }

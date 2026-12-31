@@ -41,6 +41,12 @@ const PAGE_WIDTH = 256;
 const PAGE_HEIGHT = 256;
 const PAGE_SPLATS = PAGE_WIDTH * PAGE_HEIGHT; // 65536
 
+function checkAborted(signal: AbortSignal) {
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+}
+
 export class PagedSplats implements SplatSource {
   pager?: SplatPager;
   rootUrl: string;
@@ -180,10 +186,30 @@ export class PagedSplats implements SplatSource {
   }
 
   async fetchDecodeChunk(chunk: number, requestSignal?: AbortSignal, onDownloaded?: () => void) {
-    const signal = requestSignal
-      ? AbortSignal.any([this.abortController.signal, requestSignal])
-      : this.abortController.signal;
-    signal.throwIfAborted();
+    const owner = this.abortController.signal;
+    if (!requestSignal || typeof AbortSignal.any === "function") {
+      const signal = requestSignal ? AbortSignal.any([owner, requestSignal]) : owner;
+      return this.fetchWithSignal(chunk, signal, onDownloaded);
+    }
+
+    // Older Safari lacks AbortSignal.any. Don't retain a listener per completed page.
+    checkAborted(owner);
+    checkAborted(requestSignal);
+    const combined = new AbortController();
+    const stopOwner = () => combined.abort(owner.reason);
+    const stopRequest = () => combined.abort(requestSignal.reason);
+    owner.addEventListener("abort", stopOwner);
+    requestSignal.addEventListener("abort", stopRequest);
+    try {
+      return await this.fetchWithSignal(chunk, combined.signal, onDownloaded);
+    } finally {
+      owner.removeEventListener("abort", stopOwner);
+      requestSignal.removeEventListener("abort", stopRequest);
+    }
+  }
+
+  private async fetchWithSignal(chunk: number, signal: AbortSignal, onDownloaded?: () => void) {
+    checkAborted(signal);
     let decodeBytes = undefined;
     const profile = this.pager?.onLoadProfile;
     let fetchStart = profile ? performance.now() : 0;
@@ -193,6 +219,12 @@ export class PagedSplats implements SplatSource {
     };
 
     if (this.fileType === SplatFileType.RAD) {
+      // Overlap one decoder's WASM startup with the first RAD download.
+      if (!workerPool.numWorkers && workerPool.maxWorkers > 0) {
+        void workerPool.withWorker(async () => {}).catch(() => {
+          // The actual decode will retry and report worker creation failures.
+        });
+      }
       if (profile) {
         await wasm.initialization;
         emit("wasm_init_wait", fetchStart);
@@ -200,7 +232,7 @@ export class PagedSplats implements SplatSource {
       }
       const { meta, chunksStart } = await this.getRadMeta();
       // RAD metadata is shared by all pages; cancel only this page's work.
-      signal.throwIfAborted();
+      checkAborted(signal);
       if (profile) { emit("metadata_wait", fetchStart); fetchStart = performance.now(); }
       if (chunk < 0 || chunk >= meta.chunks.length) {
         throw new Error(
@@ -269,13 +301,13 @@ export class PagedSplats implements SplatSource {
       throw new Error("No url or fileBytes provided");
     }
 
-    signal.throwIfAborted();
+    checkAborted(signal);
     if (profile) { emit("fetch", fetchStart, decodeBytes?.byteLength); }
     onDownloaded?.();
     const queueStart = profile ? performance.now() : 0;
     let decodeStart = queueStart;
     const decoded = await workerPool.withWorker(async (worker) => {
-      signal.throwIfAborted();
+      checkAborted(signal);
       if (profile) { emit("worker_queue", queueStart); decodeStart = performance.now(); }
       if (!this.pager) {
         throw new Error("PagedSplats.pager not set");
@@ -349,7 +381,7 @@ export class PagedSplats implements SplatSource {
       return lodSplats;
     });
     if (profile) { emit("decode_pack_rpc", decodeStart); }
-    signal.throwIfAborted();
+    checkAborted(signal);
     return decoded;
   }
 
@@ -573,6 +605,7 @@ export interface SplatPageRequest {
 
 export interface SplatPageRequestStatus {
   requestedPages: number;
+  failedPages?: number;
   residentPages: number;
   uploadedPages: number;
   residentSplats: number;
@@ -635,6 +668,15 @@ export class SplatPager {
   }[];
   fetchPriority: SplatPageRequest[];
   private explicitRequests?: Map<PagedSplats, Set<number>>;
+  private pageFailures = new Map<PagedSplats, Map<number, number>>();
+
+  resetPageFailures() {
+    this.pageFailures.clear();
+  }
+
+  pageFailed(splats: PagedSplats, chunk: number) {
+    return (this.pageFailures.get(splats)?.get(chunk) ?? 0) >= 3;
+  }
   private explicitDrawSignatures = new WeakMap<PagedSplats, string>();
 
   packedTexture: dyno.DynoUsampler2DArray<
@@ -996,6 +1038,13 @@ export class SplatPager {
     // Only the admitted priority window may allocate GPU pages. Late fetches
     // from an obsolete view must not evict this view's committed coverage.
     this.fetchPriority = uniqueRequests.slice(0, this.maxPages);
+    // Retry exhausted pages only after leaving the view or refreshing credentials.
+    for (const [splats, failures] of this.pageFailures) {
+      for (const chunk of failures.keys()) {
+        if (!seen.get(splats)?.has(chunk)) failures.delete(chunk);
+      }
+      if (!failures.size) this.pageFailures.delete(splats);
+    }
     this.explicitRequests = new Map();
     for (const { splats, chunk, retainInCache } of this.fetchPriority) {
       const residency = this.getSplatsChunk(splats, chunk);
@@ -1017,10 +1066,12 @@ export class SplatPager {
 
     let residentPages = 0;
     let uploadedPages = 0;
+    let failedPages = 0;
     let residentSplats = 0;
     for (const [splats, requestedChunks] of seen) {
       const residentChunks: SplatPageResidency[] = [];
       for (const chunk of requestedChunks) {
+        if (this.pageFailed(splats, chunk)) failedPages++;
         const residency = this.getSplatsChunk(splats, chunk);
         if (residency) {
           residentPages += 1;
@@ -1073,6 +1124,7 @@ export class SplatPager {
 
     return {
       requestedPages: uniqueRequests.length,
+      failedPages,
       residentPages,
       uploadedPages,
       residentSplats,
@@ -1140,6 +1192,7 @@ export class SplatPager {
   }
 
   removeSplats(splats: PagedSplats) {
+    this.pageFailures.delete(splats);
     const freedPages = new Set<number>();
 
     const chunks = this.splatsChunkToPage.get(splats);
@@ -1257,6 +1310,7 @@ export class SplatPager {
     let numPages = 0;
 
     for (const { splats, chunk } of this.fetchPriority) {
+      if (this.explicitRequests && this.pageFailed(splats, chunk)) continue;
       const pageLru = this.getSplatsChunk(splats, chunk);
       if (pageLru) {
         if (numPages >= this.maxPages) {
@@ -1309,6 +1363,7 @@ export class SplatPager {
               }
 
               // Place data in ready queue and remove self from active fetchers list
+              this.pageFailures.get(splats)?.delete(chunk);
               this.fetched.push({ splats, chunk, data });
               if (this.fetchPause > 0) {
                 await new Promise((resolve) =>
@@ -1318,6 +1373,21 @@ export class SplatPager {
             },
             async (error) => {
               // An AbortError can be expected in case the originating PagedSplat has been disposed.
+              if (fetcher.controller.signal.aborted || splats.abortController.signal.aborted ||
+                  !this.fetchers.includes(fetcher)) return;
+              if (this.explicitRequests) {
+                if (!this.explicitRequests.get(splats)?.has(chunk)) return;
+                let failures = this.pageFailures.get(splats);
+                if (!failures) this.pageFailures.set(splats, failures = new Map());
+                const attempts = (failures.get(chunk) ?? 0) + 1;
+                failures.set(chunk, attempts);
+                if (attempts >= 3) {
+                  console.warn("City page retries exhausted", chunk, error);
+                  return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 250 * 2 ** (attempts - 1)));
+                return;
+              }
               if (error.name === "AbortError") return;
               console.warn(error);
               // NOTE: backoff is needed as the fetchPriority needs to change before

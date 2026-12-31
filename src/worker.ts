@@ -1,3 +1,4 @@
+import { expandPageSh } from "./pageSh";
 import init_wasm, {
   sort_splats,
   sort32_splats,
@@ -120,13 +121,14 @@ async function decodeBytesUrl({
   let streamLength = 0;
 
   if (fileBytes) {
+    const bytes = expandPageSh(fileBytes);
     readStream = new ReadableStream({
       start(controller) {
-        controller.enqueue(fileBytes);
+        controller.enqueue(bytes);
         controller.close();
       },
     });
-    streamLength = fileBytes.length;
+    streamLength = bytes.length;
   } else if (url) {
     const request = new Request(url, {
       headers: requestHeader ? new Headers(requestHeader) : undefined,
